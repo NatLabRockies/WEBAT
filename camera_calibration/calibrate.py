@@ -152,10 +152,11 @@ class StereoCalibrationFromValidatedCorners:
         # Stereo calibration
         print("   Performing stereo calibration...")
         flags = cv2.CALIB_FIX_INTRINSIC
-        ret_stereo, mtx_left, dist_left, mtx_right, dist_right, R, T, E, F = cv2.stereoCalibrate(
+        (ret_stereo, mtx_left, dist_left, mtx_right, dist_right, R, T, E, F,
+         _, _, view_errors) = cv2.stereoCalibrateExtended(
             objpoints, imgpoints_left, imgpoints_right,
             mtx_left, dist_left, mtx_right, dist_right, img_shape,
-            criteria=self.criteria, flags=flags
+            np.eye(3), np.zeros((3, 1)), criteria=self.criteria, flags=flags
         )
         print(f"      Stereo RMS: {ret_stereo:.4f}")
         
@@ -193,9 +194,52 @@ class StereoCalibrationFromValidatedCorners:
             'img_shape': img_shape,
             'rms_left': ret_left,
             'rms_right': ret_right,
-            'rms_error': ret_stereo
+            'rms_error': ret_stereo,
+            # One RMS value per pair, combining the left and right views
+            'per_view_errors': np.sqrt(np.mean(view_errors ** 2, axis=1))
         }
         
+        return result
+    
+    def calibrate_without_outliers(self, validated_pairs, image_width=640, image_height=480,
+                                   outlier_factor=3.0, **calibrate_options):
+        """
+        Calibrate, drop pairs with a high stereo error and refit until none remain
+        
+        Args:
+            validated_pairs: List of validated corner pairs (not modified)
+            image_width: Width of calibration images
+            image_height: Height of calibration images
+            outlier_factor: Drop pairs whose stereo RMS error exceeds this many
+                times the median pair error. None keeps every pair.
+            **calibrate_options: Passed to calibrate()
+            
+        Returns:
+            dict: Calibration results, including 'num_pairs' and 'excluded_pairs'
+        """
+        if outlier_factor is not None and outlier_factor <= 1:
+            raise ValueError("outlier_factor must be greater than 1")
+        
+        kept = list(validated_pairs)
+        excluded = []
+        while True:
+            data = self.prepare_calibration_data(kept, image_width, image_height)
+            result = self.calibrate(*data, **calibrate_options)
+            if outlier_factor is None:
+                break
+            
+            errors = result['per_view_errors']
+            limit = outlier_factor * np.median(errors)
+            if not np.any(errors > limit):
+                break
+            
+            excluded += [(pair['left_file'], float(error), float(limit))
+                         for pair, error in zip(kept, errors) if error > limit]
+            kept = [pair for pair, error in zip(kept, errors) if error <= limit]
+            print(f"\nExcluded pairs above {limit:.2f} px; {len(kept)} pairs remain")
+        
+        result['num_pairs'] = len(kept)
+        result['excluded_pairs'] = excluded
         return result
     
     def save_calibration_xml(self, calib_data, output_dir, filename='stereoMap_validated.xml'):
@@ -254,6 +298,15 @@ class StereoCalibrationFromValidatedCorners:
             f.write(f"Right Camera RMS Error:       {calib_data['rms_right']:.4f} pixels\n")
             f.write(f"Stereo Calibration RMS Error: {calib_data['rms_error']:.4f} pixels\n")
             f.write(f"Image Resolution:             {calib_data['img_shape'][0]} x {calib_data['img_shape'][1]}\n\n")
+            
+            if 'excluded_pairs' in calib_data:
+                f.write("PAIR SELECTION:\n")
+                f.write("-"*70 + "\n")
+                f.write(f"Pairs used:     {calib_data['num_pairs']}\n")
+                f.write(f"Pairs excluded: {len(calib_data['excluded_pairs'])}\n")
+                for name, error, limit in calib_data['excluded_pairs']:
+                    f.write(f"  {name}: {error:.2f} px (limit {limit:.2f} px)\n")
+                f.write("\n")
             
             f.write("INTERPRETATION:\n")
             f.write("-"*70 + "\n")
@@ -317,7 +370,7 @@ def main():
     print("="*70)
     
     # Configuration
-    VALIDATION_FILE = "experiment_data/validated_corners/validation_report.json"
+    VALIDATION_FILE = "experiment_data/validated_corners_auto_refined/validation_report.json"
     OUTPUT_DIR = "./"
     CHECKERBOARD_SIZE = (7, 7)
     SQUARE_SIZE_MM = 100
@@ -325,7 +378,9 @@ def main():
     IMAGE_HEIGHT = 480
     # True: fixed principal point, fx = fy, k1 only. False: OpenCV's default model
     CONSTRAIN_INTRINSICS = True
-    SUFFIX = "constrained" if CONSTRAIN_INTRINSICS else "from_validated"
+    SUFFIX = "constrained" if CONSTRAIN_INTRINSICS else "normal"
+    # Drop pairs above this multiple of the median pair error (None: keep all)
+    OUTLIER_FACTOR = 3.0
     
     # Initialize calibrator
     calibrator = StereoCalibrationFromValidatedCorners(
@@ -345,16 +400,12 @@ def main():
         print("No validated pairs found!")
         return
     
-    # Prepare calibration data
-    objpoints, imgpoints_left, imgpoints_right, img_shape = calibrator.prepare_calibration_data(
+    # Perform calibration, using the same camera model to find outlier pairs
+    calib_data = calibrator.calibrate_without_outliers(
         validated_pairs,
         image_width=IMAGE_WIDTH,
-        image_height=IMAGE_HEIGHT
-    )
-    
-    # Perform calibration
-    calib_data = calibrator.calibrate(
-        objpoints, imgpoints_left, imgpoints_right, img_shape,
+        image_height=IMAGE_HEIGHT,
+        outlier_factor=OUTLIER_FACTOR,
         constrain_intrinsics=CONSTRAIN_INTRINSICS
     )
     

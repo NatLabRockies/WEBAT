@@ -6,9 +6,11 @@ dependencies:
   - pip
   - pandas
   - matplotlib
+  - ipympl
   - scikit-learn
   - opencv
   - keras
+  - tensorflow
   - numpy
   - ipython
   - tqdm
